@@ -39,13 +39,21 @@ class Policy:
     commands: list[Rule] = field(default_factory=list)
     hosts: list[Rule] = field(default_factory=list)
     max_writes_per_run: int | None = None
+    # The actions a generic tool may perform ("<tool>:<action>" globs, see normalize.OPERATION_KEYS). None: a mandate written
+    # before this family, whose calls are not checked by action. Deny rules always apply and win over any allow rule.
+    operations: list[Rule] | None = None
+    operations_deny: list[Rule] = field(default_factory=list)
 
     def families(self) -> dict[str, list[Rule]]:
-        return {"tools": self.tools, "paths.read": self.reads, "paths.write": self.writes,
-                "commands": self.commands, "hosts": self.hosts}
+        out = {"tools": self.tools, "paths.read": self.reads, "paths.write": self.writes,
+               "commands": self.commands, "hosts": self.hosts}
+        if self.operations is not None:
+            out["operations"] = self.operations
+        return out
 
     def rule_count(self) -> int:
-        return sum(len(v) for v in self.families().values()) + (self.max_writes_per_run is not None)
+        return (sum(len(v) for v in self.families().values()) + len(self.operations_deny)
+                + (self.max_writes_per_run is not None))
 
 
 @dataclass
@@ -275,6 +283,15 @@ def check(shape: CallShape, policy: Policy, writes_so_far: int = 0, written: set
     for h in shape.hosts:
         if not any(host_match(r.value, h) for r in policy.hosts):
             out.append(Violation("hosts", h, f"host {h} is not in the mandate"))
+    denied = [s for s in dict.fromkeys(shape.operations + shape.identifiers)
+              if any(_op_match(r.value, s) for r in policy.operations_deny)] if policy.operations_deny else []
+    if policy.operations_deny and shape.unread and not denied:
+        denied = [f"{shape.tool}:<arguments too large or deep to check>"]  # a partial read never clears a deny
+    for op in denied:
+        out.append(Violation("operations_deny", op, f"operation {op} is denied by the mandate"))
+    for op in shape.operations:
+        if op not in denied and policy.operations is not None and not any(_op_match(r.value, op) for r in policy.operations):
+            out.append(Violation("operations", op, f"operation {op} is not in the mandate"))
     if policy.max_writes_per_run is not None and shape.write_count:
         cost = write_cost(shape, policy, written)
         if cost and writes_so_far + cost > policy.max_writes_per_run:
@@ -290,6 +307,12 @@ def check(shape: CallShape, policy: Policy, writes_so_far: int = 0, written: set
     return out
 
 
+def _op_match(rule: str, op: str) -> bool:
+    """A case-insensitive glob over "<tool>:<action>" (connector action names vary in case)."""
+    import fnmatch
+    return fnmatch.fnmatchcase(op.lower(), rule.lower())
+
+
 # ---------------------------------------------------------------- compiling
 
 def compile_policy(job: str, runs: dict[str, list[CallShape]], workdir: str = "",
@@ -303,6 +326,7 @@ def compile_policy(job: str, runs: dict[str, list[CallShape]], workdir: str = ""
     cmd_count: Counter[tuple] = Counter()
     exact: Counter[str] = Counter()
     hosts: Counter[str] = Counter()
+    operations: Counter[str] = Counter()
     hist: dict[str, Counter] = defaultdict(Counter)
     max_writes = 0
     for run_id in sorted(runs):
@@ -333,6 +357,8 @@ def compile_policy(job: str, runs: dict[str, list[CallShape]], workdir: str = ""
             for host in shape.hosts:
                 if not host.startswith("<invalid"):
                     bump("hosts", hosts, host)
+            for op in shape.operations:
+                bump("operations", operations, op)
             run_writes += shape.write_count
         max_writes = max(max_writes, run_writes)
     commands: Counter[str] = Counter()
@@ -349,7 +375,8 @@ def compile_policy(job: str, runs: dict[str, list[CallShape]], workdir: str = ""
 
     return Policy(job=job, workdir=workdir, observed_runs=len(runs), history_runs=len(hist_runs),
                   tools=rules(tools, "tools"), reads=rules(reads, "reads"), writes=rules(writes, "writes"),
-                  commands=rules(commands, "commands"), hosts=rules(hosts, "hosts"), max_writes_per_run=max_writes)
+                  commands=rules(commands, "commands"), hosts=rules(hosts, "hosts"), max_writes_per_run=max_writes,
+                  operations=rules(operations, "operations"))
 
 
 def _q(word: str) -> str:
@@ -395,6 +422,10 @@ def render(policy: Policy) -> str:
     block("write", policy.writes, "  ")
     block("commands", policy.commands)
     block("hosts", policy.hosts)
+    if policy.operations is not None:
+        block("operations", policy.operations)
+    if policy.operations_deny:
+        block("operations_deny", policy.operations_deny)
     lines.append("limits:")
     mw = "null" if policy.max_writes_per_run is None else str(policy.max_writes_per_run)
     lines.append(f"  max_writes_per_run: {mw}")
@@ -427,7 +458,7 @@ def parse(text: str) -> Policy:
     section: str | None = None
     sub: str | None = None
     targets = {"tools": pol.tools, "commands": pol.commands, "hosts": pol.hosts,
-               "paths.read": pol.reads, "paths.write": pol.writes}
+               "paths.read": pol.reads, "paths.write": pol.writes, "operations_deny": pol.operations_deny}
     saw_version = False
     for n, raw in enumerate(text.splitlines(), 1):
         if not raw.strip() or raw.lstrip().startswith("#"):
@@ -460,9 +491,12 @@ def parse(text: str) -> Policy:
                 pol.observed_runs = int(val or 0)
             elif name == "history_runs":
                 pol.history_runs = int(val or 0)
-            elif name in ("tools", "commands", "hosts", "paths", "limits"):
+            elif name in ("tools", "commands", "hosts", "paths", "limits", "operations", "operations_deny"):
                 if val not in ("", "[]"):
                     raise PolicyParseError(f"line {n}: {name} must be a list or block")
+                if name == "operations":
+                    pol.operations = []
+                    targets["operations"] = pol.operations
             else:
                 raise PolicyParseError(f"line {n}: unknown key {name!r}")
         elif section == "paths" and name in ("read", "write"):

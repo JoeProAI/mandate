@@ -37,6 +37,8 @@ def setup(parser: argparse.ArgumentParser) -> None:
                            help="seed observations from existing Hermes run history first: "
                                 "history, cron:<job>, or a session .jsonl file or directory")
             p.add_argument("--workdir", help="job workdir for learned calls (default: the cron job's workdir)")
+            p.add_argument("--deny", action="append", default=[], metavar="OPERATION",
+                           help="never allow this operation (\"<tool>:<action>\" glob, e.g. '*:*REFUND*'); repeatable, kept by every later proposal")
         if name == "approve":
             p.add_argument("--yes", action="store_true", help="approve without the interactive prompt")
             p.add_argument("--observe", action="store_true", help="approve but keep the job in observe mode")
@@ -170,6 +172,11 @@ def cmd_propose(args, eng: Engine) -> int:
         raise UserError(f"no observed calls for {args.job} yet. If it has Hermes history, try "
                         f"`hermes mandate propose {args.job} --learn-from history`.")
     pol = P.compile_policy(_name(job), runs, root, learned)
+    # Deny rules are never learned away: every earlier version's denies, plus any given now, carry into the proposal.
+    deny = {r.value for row in (eng.store.latest_pending(job["job_id"]), eng.store.active_policy(job["job_id"])) if row is not None
+            for r in P.parse(row["yaml"]).operations_deny}
+    deny |= {d.strip() for d in getattr(args, "deny", []) or [] if d and d.strip()}
+    pol.operations_deny = [P.Rule(v) for v in sorted(deny)]
     text = P.render(pol)
     sha = P.content_hash(text)
     store = eng.store
@@ -336,13 +343,19 @@ def cmd_widen(args, eng: Engine) -> int:
     sh = CallShape.from_json(shape)
     # Widen every failing aspect of the drifted call, not only the first.
     violations = P.check(sh, new, 0)
+    if violations and all(v.family == "operations_deny" for v in violations):
+        print(f"drift #{d['id']} is a denied operation; widening never removes a deny rule. Nothing proposed.")
+        return 0
     if not violations:
         print(f"drift #{d['id']} is already allowed by v{base_row['version']}")
         return 0
     for v in violations:
         value = _broaden(v.family, v.subject, shape) if args.pattern else v.subject
         target = {"tools": new.tools, "paths.read": new.reads, "paths.write": new.writes,
-                  "commands": new.commands, "hosts": new.hosts}.get(v.family)
+                  "commands": new.commands, "hosts": new.hosts, "operations": new.operations}.get(v.family)
+        if v.family == "operations_deny":
+            print(f"  ! {v.subject} is denied by the mandate; widening never removes a deny rule")
+            continue
         if v.family == "limits":
             new.max_writes_per_run = (new.max_writes_per_run or 0) + max(1, sh.write_count)
         elif target is not None and value not in {r.value for r in target}:

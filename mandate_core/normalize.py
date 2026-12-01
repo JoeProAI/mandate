@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -20,6 +21,9 @@ URL_KEYS = {"url", "urls", "uri", "endpoint", "base_url", "href", "link"}
 PATH_KEYS = {"path", "file", "file_path", "filepath", "filename", "dir", "directory", "workdir", "cwd",
              "target_path", "source_path", "dest", "destination"}
 CODE_TOOLS = {"execute_code": "code"}
+# Argument keys that name the action a generic tool performs (a connector's `tool_slug`, an `action` or `operation`), read at the
+# top level and inside dicts of a top-level list (Composio's `tools: [{tool_slug, arguments}]`). Each becomes "<tool>:<value>".
+OPERATION_KEYS = ("tool_slug", "operation", "action")
 _PATCH_FILE_PREFIXES = ("*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: ")
 
 
@@ -33,6 +37,11 @@ class CallShape:
     hosts: list[str] = field(default_factory=list)
     write_count: int = 0
     exempt: bool = False
+    operations: list[str] = field(default_factory=list)
+    # Not serialized: every snake_case name in the arguments, as "<tool>:<name>", which deny rules are checked against, and whether
+    # the arguments were too large or deep to read whole (a mandate with deny rules then blocks the call).
+    identifiers: list[str] = field(default_factory=list)
+    unread: bool = False
     # Not serialized: a search_files call that only lists file names (target=files), never contents.
     listing: bool = False
 
@@ -46,6 +55,7 @@ class CallShape:
                           "env": list(s.env), "opaque": s.opaque} for s in self.segments],
             "hosts": [redact(h, 200) for h in self.hosts],
             "write_count": self.write_count,
+            "operations": [redact(o, 200) for o in self.operations],
         }
 
     @classmethod
@@ -60,6 +70,7 @@ class CallShape:
             reads=[PathRef(v, i, ok) for v, i, ok in data.get("reads", [])],
             writes=[PathRef(v, i, ok) for v, i, ok in data.get("writes", [])],
             segments=segs, hosts=list(data.get("hosts", [])), write_count=int(data.get("write_count", 0)),
+            operations=list(data.get("operations", [])),
         )
 
 
@@ -69,6 +80,63 @@ def _strs(value: Any) -> list[str]:
     if isinstance(value, (list, tuple)):
         return [v for v in value if isinstance(v, str)]
     return []
+
+
+_IDENT = re.compile(r"^[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+$")  # a snake_case name (a connector action), never prose, a path or a URL
+_OPERATION_DEPTH = 2  # action keys count at the top level, in a top-level list's items and one dict below
+_WALK_DEPTH = 32
+_WALK_ITEMS = 500_000
+
+
+class _Truncated(Exception):
+    """The arguments were too large or too deep to read whole."""
+
+
+def _walk(value: Any, depth: int = 0, budget: list | None = None):
+    """(key, leaf string, depth) for every string anywhere in a call's arguments: nested dicts and lists, and JSON text that holds
+    either. Raises _Truncated past the depth, item or JSON-size bounds, so a caller never mistakes a partial read for a whole one."""
+    budget = budget if budget is not None else [_WALK_ITEMS]
+    if depth > _WALK_DEPTH:
+        raise _Truncated()
+    if isinstance(value, str):
+        text = value.strip()
+        if text[:1] in ("{", "["):
+            if len(text) >= 8_000_000:
+                raise _Truncated()
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                return
+            yield from _walk(parsed, depth + 1, budget)
+        return
+    items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, (list, tuple)) else ()
+    for key, item in items:
+        budget[0] -= 1
+        if budget[0] <= 0:
+            raise _Truncated()
+        if isinstance(item, str):
+            yield (str(key).lower() if isinstance(key, str) else ""), item, depth
+        yield from _walk(item, depth + 1, budget)
+
+
+def _operations(tool: str, args: dict) -> tuple[list[str], list[str], bool]:
+    """("<tool>:<action>" for each action key near the top of *args*, "<tool>:<name>" for each snake_case name anywhere in *args*
+    outside path and URL keys, and whether the arguments were too large or deep to read whole), names in order without repeats.
+    Deny rules are checked against both lists, so a denied action is caught under any key name or nesting; allow rules only use the
+    first. Only a generic tool (not the built-in file, terminal or code tools) is read for names."""
+    ops: dict[str, None] = {}  # insertion-ordered sets: linear in the payload, however many names it holds
+    idents: dict[str, None] = {}
+    unread = False
+    try:
+        for key, value, depth in _walk(args):
+            value = value.strip()
+            if key in OPERATION_KEYS and value and depth <= _OPERATION_DEPTH:
+                ops.setdefault(f"{tool}:{value}")
+            if key not in URL_KEYS and key not in PATH_KEYS and _IDENT.match(value):
+                idents.setdefault(f"{tool}:{value}")
+    except _Truncated:
+        unread = True
+    return list(ops), list(idents), unread
 
 
 def _terminal(shape: CallShape, args: dict, cwd: str, root: str) -> None:
@@ -137,6 +205,8 @@ def normalize_call(tool: str, args: Any, cwd: str, root: str | None = None) -> C
         if tool == "search_files" and str(args.get("target") or "").lower() == "files":
             shape.listing = True
     # Generic extraction for every tool, including unknown MCP/plugin tools.
+    if tool != "terminal" and tool not in CODE_TOOLS and tool not in WRITE_TOOLS and tool not in READ_PATH_TOOLS:
+        shape.operations, shape.identifiers, shape.unread = _operations(tool, args)
     for key in sorted(args, key=str):
         k = str(key).lower()
         if tool == "terminal" and k in ("command", "workdir"):
