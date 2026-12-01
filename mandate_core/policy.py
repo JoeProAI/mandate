@@ -284,7 +284,7 @@ def check(shape: CallShape, policy: Policy, writes_so_far: int = 0, written: set
         if not any(host_match(r.value, h) for r in policy.hosts):
             out.append(Violation("hosts", h, f"host {h} is not in the mandate"))
     denied = [s for s in dict.fromkeys(shape.operations + shape.identifiers)
-              if any(_op_match(r.value, s) for r in policy.operations_deny)]
+              if any(_op_match(r.value, s) for r in policy.operations_deny)] if policy.operations_deny else []
     if policy.operations_deny and shape.unread and not denied:
         denied = [f"{shape.tool}:<arguments too large or deep to check>"]  # a partial read never clears a deny
     for op in denied:

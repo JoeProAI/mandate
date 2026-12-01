@@ -85,7 +85,7 @@ def _strs(value: Any) -> list[str]:
 _IDENT = re.compile(r"^[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+$")  # a snake_case name (a connector action), never prose, a path or a URL
 _OPERATION_DEPTH = 2  # action keys count at the top level, in a top-level list's items and one dict below
 _WALK_DEPTH = 32
-_WALK_ITEMS = 50_000
+_WALK_ITEMS = 500_000
 
 
 class _Truncated(Exception):
@@ -101,7 +101,7 @@ def _walk(value: Any, depth: int = 0, budget: list | None = None):
     if isinstance(value, str):
         text = value.strip()
         if text[:1] in ("{", "["):
-            if len(text) >= 200_000:
+            if len(text) >= 8_000_000:
                 raise _Truncated()
             try:
                 parsed = json.loads(text)
@@ -124,22 +124,19 @@ def _operations(tool: str, args: dict) -> tuple[list[str], list[str], bool]:
     outside path and URL keys, and whether the arguments were too large or deep to read whole), names in order without repeats.
     Deny rules are checked against both lists, so a denied action is caught under any key name or nesting; allow rules only use the
     first. Only a generic tool (not the built-in file, terminal or code tools) is read for names."""
-    ops: list[str] = []
-    idents: list[str] = []
+    ops: dict[str, None] = {}  # insertion-ordered sets: linear in the payload, however many names it holds
+    idents: dict[str, None] = {}
+    unread = False
     try:
         for key, value, depth in _walk(args):
             value = value.strip()
             if key in OPERATION_KEYS and value and depth <= _OPERATION_DEPTH:
-                op = f"{tool}:{value}"
-                if op not in ops:
-                    ops.append(op)
+                ops.setdefault(f"{tool}:{value}")
             if key not in URL_KEYS and key not in PATH_KEYS and _IDENT.match(value):
-                ident = f"{tool}:{value}"
-                if ident not in idents:
-                    idents.append(ident)
+                idents.setdefault(f"{tool}:{value}")
     except _Truncated:
-        return ops, idents, True
-    return ops, idents, False
+        unread = True
+    return list(ops), list(idents), unread
 
 
 def _terminal(shape: CallShape, args: dict, cwd: str, root: str) -> None:

@@ -3,6 +3,7 @@ from mandate_core import policy as P
 from mandate_core.normalize import normalize_call
 
 import argparse
+import json
 from types import SimpleNamespace
 
 from mandate_core import cli
@@ -102,7 +103,7 @@ def test_a_denied_action_is_caught_under_any_key_or_nesting():
 
 def test_arguments_too_large_or_deep_to_read_never_clear_a_deny():
     deny = P.Policy(job="j", tools=[P.Rule(COMPOSIO)], operations_deny=[P.Rule("*:*REFUND*")])
-    padded = {"tools": [{"tool_slug": "QUICKBOOKS_LIST_INVOICES"}] * 50_100 + [{"tool_slug": "QUICKBOOKS_CREATE_REFUND_RECEIPT"}]}
+    padded = {"tools": [{"tool_slug": "QUICKBOOKS_LIST_INVOICES"}] * 500_100 + [{"tool_slug": "QUICKBOOKS_CREATE_REFUND_RECEIPT"}]}
     deep = {"tool_slug": "QUICKBOOKS_CREATE_REFUND_RECEIPT"}  # past the depth bound: never read, still blocked
     for _ in range(40):
         deep = {"x": deep}
@@ -122,6 +123,19 @@ def test_ordinary_large_or_nested_connector_payloads_are_read_whole():
     for args in (notion, sheets):
         shape = normalize_call(COMPOSIO, args, "/w")
         assert not shape.unread and P.check(shape, deny) == []
+
+
+def test_many_distinct_names_are_read_in_linear_time():
+    import time
+    args = {"tools": [{"tool_slug": "GOOGLESHEETS_BATCH_UPDATE", "arguments": {"keys": [f"row_{i}" for i in range(49_000)]}}]}
+    start = time.perf_counter()
+    shape = normalize_call(COMPOSIO, args, "/w")
+    assert len(shape.identifiers) == 49_001 and not shape.unread
+    assert time.perf_counter() - start < 2.0  # was 14 s with list dedupe
+    text = {"tools": json.dumps([{"tool_slug": "GOOGLESHEETS_BATCH_UPDATE", "arguments": {"values": [[f"row{i}"] for i in range(160_000)]}}])}
+    start = time.perf_counter()
+    assert len(text["tools"]) > 2_000_000 and not normalize_call(COMPOSIO, text, "/w").unread  # a 2.5 MB sheet update is read whole
+    assert time.perf_counter() - start < 3.0
 
 
 def test_an_action_key_deep_in_a_payload_is_data_not_an_operation():
