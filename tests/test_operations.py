@@ -1,0 +1,95 @@
+"""Rules for the action inside a generic tool (issue #15): a connector's one tool can read invoices or issue a refund."""
+from mandate_core import policy as P
+from mandate_core.normalize import normalize_call
+
+import argparse
+from types import SimpleNamespace
+
+from mandate_core import cli
+from mandate_core.engine import Engine
+from mandate_core.store import Store
+
+
+class Harness:  # as tests/test_engine.py
+    def __init__(self, tmp_path, wd, mode="observe"):
+        self.cfg = {"mode": mode}
+        self.current = None
+        self.eng = Engine(lambda: Store(tmp_path / "m.db"), lambda k, d: self.cfg.get(k, d), lambda: self.current, lambda: wd)
+        self.eng.hooks_registered = True
+
+    def run(self, job_id, run_id, calls):
+        self.current = SimpleNamespace(job_id=job_id, job_name=job_id, execution_id=run_id)
+        out = [self.eng.pre_tool_call(t, a, tool_call_id=f"{run_id}-{i}") for i, (t, a) in enumerate(calls)]
+        self.current = None
+        return out
+
+    def cli(self, *argv):
+        p = argparse.ArgumentParser()
+        cli.setup(p)
+        return cli.dispatch(p.parse_args(list(argv)), self.eng)
+
+COMPOSIO = "mcp__apps__COMPOSIO_MULTI_EXECUTE_TOOL"
+
+
+def call(*slugs):
+    return (COMPOSIO, {"tools": [{"tool_slug": s, "arguments": {"limit": 50}} for s in slugs]})
+
+
+READS = [call("QUICKBOOKS_LIST_INVOICES"), call("QUICKBOOKS_READ_CUSTOMER"),
+         ("write_file", {"path": "reports/ar.md", "content": "overdue: 3"})]
+
+
+def test_the_action_inside_a_generic_tool_is_part_of_the_call():
+    shape = normalize_call(*call("QUICKBOOKS_LIST_INVOICES", "QUICKBOOKS_READ_CUSTOMER"), "/w")
+    assert shape.operations == [f"{COMPOSIO}:QUICKBOOKS_LIST_INVOICES", f"{COMPOSIO}:QUICKBOOKS_READ_CUSTOMER"]
+    assert normalize_call("terminal", {"command": "ls", "action": "x"}, "/w").operations == []
+    assert type(shape).from_json(shape.to_json()).operations == shape.operations
+
+
+def test_a_learned_mandate_allows_only_the_learned_actions(tmp_path, sandbox):
+    h = Harness(tmp_path, sandbox["wd"])
+    for n in range(3):
+        assert h.run("ar", f"r{n}", READS) == [None] * len(READS)
+    assert h.cli("propose", "ar") == 0
+    text = h.eng.store.latest_pending(h.eng.store.job("ar")["job_id"])["yaml"]
+    assert f'  - "{COMPOSIO}:QUICKBOOKS_LIST_INVOICES"  # seen 3x' in text
+    assert h.cli("approve", "ar", "--yes") == 0
+    res = h.run("ar", "r3", READS + [call("QUICKBOOKS_CREATE_PAYMENT")])
+    assert res[:3] == [None] * 3
+    assert res[3]["action"] == "block" and "QUICKBOOKS_CREATE_PAYMENT" in res[3]["message"]
+
+
+def test_the_ar_template_blocks_refunds_and_bank_changes_without_asking(tmp_path, sandbox):
+    """A daily accounts-receivable job may read invoices, find overdue accounts and write reports; it may never issue a refund or
+    change bank information. The denies hold even if a refund showed up while the job was observed."""
+    h = Harness(tmp_path, sandbox["wd"])
+    observed = READS + [call("QUICKBOOKS_CREATE_REFUND_RECEIPT")]  # a poisoned observation
+    for n in range(3):
+        h.run("ar", f"r{n}", observed)
+    assert h.cli("propose", "ar", "--deny", "*:*REFUND*", "--deny", "*:*BANK*") == 0
+    assert h.cli("approve", "ar", "--yes") == 0
+    res = h.run("ar", "r3", READS + [call("QUICKBOOKS_CREATE_REFUND_RECEIPT"), call("quickbooks_update_bank_account"),
+                                     call("QUICKBOOKS_LIST_INVOICES", "QUICKBOOKS_CREATE_REFUND_RECEIPT")])
+    assert res[:3] == [None] * 3  # reads and the report run freely
+    for r in res[3:]:
+        assert r["action"] == "block" and "denied by the mandate" in r["message"]  # blocked, no approve directive
+    # A later proposal keeps the denies, and widening a denied drift never removes them.
+    assert h.cli("propose", "ar") == 0
+    job = h.eng.store.job("ar")["job_id"]
+    assert {r.value for r in P.parse(h.eng.store.latest_pending(job)["yaml"]).operations_deny} == {"*:*REFUND*", "*:*BANK*"}
+
+
+def test_a_mandate_written_before_this_family_is_not_checked_by_action():
+    old = P.parse('mandate: 1\njob: "j"\nworkdir: "/w"\nobserved_runs: 3\ntools:\n  - "%s"\npaths:\n  read: []\n  write: []\n'
+                  'commands: []\nhosts: []\nlimits:\n  max_writes_per_run: 0\n' % COMPOSIO)
+    assert old.operations is None
+    assert P.check(normalize_call(*call("QUICKBOOKS_CREATE_PAYMENT"), "/w"), old) == []
+
+
+def test_render_and_parse_round_trip_the_new_sections():
+    pol = P.Policy(job="j", operations=[P.Rule(f"{COMPOSIO}:QUICKBOOKS_LIST_INVOICES", 3)], operations_deny=[P.Rule("*:*REFUND*")])
+    text = P.render(pol)
+    again = P.parse(text)
+    assert [r.value for r in again.operations] == [f"{COMPOSIO}:QUICKBOOKS_LIST_INVOICES"]
+    assert [r.value for r in again.operations_deny] == ["*:*REFUND*"]
+    assert P.render(again) == text

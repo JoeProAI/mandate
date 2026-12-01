@@ -52,6 +52,8 @@ Fields:
 | `paths.write` | Globs for writes, including redirect targets. |
 | `commands` | Command rules (see below). |
 | `hosts` | Allowed hostnames. Empty means no host is allowed. |
+| `operations` | Allowed actions of a generic tool, as `"<tool>:<action>"` globs (case-insensitive). The action is read from `tool_slug`, `operation` or `action` in the call's arguments, also inside dicts of a top-level list (a connector's `tools: [{tool_slug, ...}]`). A mandate without this section (written before it existed) is not checked by action. |
+| `operations_deny` | Actions that are always blocked, even if observed or allowed above. Added with `hermes mandate propose <job> --deny '<glob>'`; every later proposal keeps them, and `widen` never removes one. |
 | `limits.max_writes_per_run` | Write budget for one run. Compiled from the highest write count seen in the observed runs. `null` disables the budget. |
 
 A command rule is the command head plus subcommand words, then the flags that are allowed. A call may use a subset of those flags. `env X=1 cmd` is unwrapped, and `X` must be listed. `-<flag>` allows that flag; `-*` on a rule allows any flags. `=<exact text>` allows one exact segment that Mandate otherwise refuses to reason about, for example `=bash -c 'make test'`.

@@ -14,7 +14,7 @@ TEXT = (0xE8, 0xEE, 0xF8)
 DIM = (0x6B, 0x7A, 0x99)
 SPARK = "\u2581\u2582\u2583\u2584\u2585\u2586\u2587\u2588"
 FAMILY_OF = {"tools": "tools", "paths.read": "paths", "paths.write": "paths", "commands": "commands",
-             "hosts": "hosts", "limits": "paths"}
+             "hosts": "hosts", "limits": "paths", "operations": "tools", "operations_deny": "tools"}
 TRACKS = ("tools", "paths", "commands", "hosts")
 
 
@@ -43,7 +43,9 @@ def _rules(pol: Policy | None, track: str):
         return []
     if track == "paths":
         return pol.reads + pol.writes
-    return {"tools": pol.tools, "commands": pol.commands, "hosts": pol.hosts}[track]
+    if track == "tools":
+        return pol.tools + (pol.operations or [])
+    return {"commands": pol.commands, "hosts": pol.hosts}[track]
 
 
 def leash_line(job: str, active: Policy | None, version: int | None, sha: str | None, mode: str,

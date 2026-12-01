@@ -20,6 +20,9 @@ URL_KEYS = {"url", "urls", "uri", "endpoint", "base_url", "href", "link"}
 PATH_KEYS = {"path", "file", "file_path", "filepath", "filename", "dir", "directory", "workdir", "cwd",
              "target_path", "source_path", "dest", "destination"}
 CODE_TOOLS = {"execute_code": "code"}
+# Argument keys that name the action a generic tool performs (a connector's `tool_slug`, an `action` or `operation`), read at the
+# top level and inside dicts of a top-level list (Composio's `tools: [{tool_slug, arguments}]`). Each becomes "<tool>:<value>".
+OPERATION_KEYS = ("tool_slug", "operation", "action")
 _PATCH_FILE_PREFIXES = ("*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: ")
 
 
@@ -33,6 +36,7 @@ class CallShape:
     hosts: list[str] = field(default_factory=list)
     write_count: int = 0
     exempt: bool = False
+    operations: list[str] = field(default_factory=list)
     # Not serialized: a search_files call that only lists file names (target=files), never contents.
     listing: bool = False
 
@@ -46,6 +50,7 @@ class CallShape:
                           "env": list(s.env), "opaque": s.opaque} for s in self.segments],
             "hosts": [redact(h, 200) for h in self.hosts],
             "write_count": self.write_count,
+            "operations": [redact(o, 200) for o in self.operations],
         }
 
     @classmethod
@@ -60,6 +65,7 @@ class CallShape:
             reads=[PathRef(v, i, ok) for v, i, ok in data.get("reads", [])],
             writes=[PathRef(v, i, ok) for v, i, ok in data.get("writes", [])],
             segments=segs, hosts=list(data.get("hosts", [])), write_count=int(data.get("write_count", 0)),
+            operations=list(data.get("operations", [])),
         )
 
 
@@ -69,6 +75,20 @@ def _strs(value: Any) -> list[str]:
     if isinstance(value, (list, tuple)):
         return [v for v in value if isinstance(v, str)]
     return []
+
+
+def _operations(tool: str, args: dict) -> list[str]:
+    """"<tool>:<action>" for every action key in *args* and in the dicts of its top-level lists, in order, without repeats."""
+    found: list[str] = []
+    places = [args] + [item for value in args.values() if isinstance(value, list) for item in value if isinstance(item, dict)]
+    for place in places:
+        for key in OPERATION_KEYS:
+            value = place.get(key)
+            if isinstance(value, str) and value.strip():
+                op = f"{tool}:{value.strip()}"
+                if op not in found:
+                    found.append(op)
+    return found
 
 
 def _terminal(shape: CallShape, args: dict, cwd: str, root: str) -> None:
@@ -137,6 +157,8 @@ def normalize_call(tool: str, args: Any, cwd: str, root: str | None = None) -> C
         if tool == "search_files" and str(args.get("target") or "").lower() == "files":
             shape.listing = True
     # Generic extraction for every tool, including unknown MCP/plugin tools.
+    if tool != "terminal" and tool not in CODE_TOOLS:
+        shape.operations = _operations(tool, args)
     for key in sorted(args, key=str):
         k = str(key).lower()
         if tool == "terminal" and k in ("command", "workdir"):
