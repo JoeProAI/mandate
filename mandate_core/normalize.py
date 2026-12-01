@@ -38,8 +38,10 @@ class CallShape:
     write_count: int = 0
     exempt: bool = False
     operations: list[str] = field(default_factory=list)
-    # Not serialized: every identifier-like string in the arguments, as "<tool>:<value>", which deny rules are checked against.
+    # Not serialized: every snake_case name in the arguments, as "<tool>:<name>", which deny rules are checked against, and whether
+    # the arguments were too large or deep to read whole (a mandate with deny rules then blocks the call).
     identifiers: list[str] = field(default_factory=list)
+    unread: bool = False
     # Not serialized: a search_files call that only lists file names (target=files), never contents.
     listing: bool = False
 
@@ -80,51 +82,64 @@ def _strs(value: Any) -> list[str]:
     return []
 
 
-_IDENT = re.compile(r"^[A-Za-z0-9_.:/-]{3,120}$")
+_IDENT = re.compile(r"^[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+$")  # a snake_case name (a connector action), never prose, a path or a URL
+_OPERATION_DEPTH = 2  # action keys count at the top level, in a top-level list's items and one dict below
 _WALK_DEPTH = 6
 _WALK_ITEMS = 2000
 
 
+class _Truncated(Exception):
+    """The arguments were too large or too deep to read whole."""
+
+
 def _walk(value: Any, depth: int = 0, budget: list | None = None):
-    """(key, leaf string) pairs anywhere in a call's arguments: nested dicts and lists, and JSON text that holds either."""
+    """(key, leaf string, depth) for every string anywhere in a call's arguments: nested dicts and lists, and JSON text that holds
+    either. Raises _Truncated past the depth, item or JSON-size bounds, so a caller never mistakes a partial read for a whole one."""
     budget = budget if budget is not None else [_WALK_ITEMS]
-    if depth > _WALK_DEPTH or budget[0] <= 0:
-        return
+    if depth > _WALK_DEPTH:
+        raise _Truncated()
     if isinstance(value, str):
         text = value.strip()
-        if text[:1] in ("{", "[") and len(text) < 200_000:
+        if text[:1] in ("{", "["):
+            if len(text) >= 200_000:
+                raise _Truncated()
             try:
-                yield from _walk(json.loads(text), depth + 1, budget)
+                parsed = json.loads(text)
             except ValueError:
-                pass
+                return
+            yield from _walk(parsed, depth + 1, budget)
         return
     items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, (list, tuple)) else ()
     for key, item in items:
         budget[0] -= 1
         if budget[0] <= 0:
-            return
+            raise _Truncated()
         if isinstance(item, str):
-            yield str(key).lower() if isinstance(key, str) else "", item
+            yield (str(key).lower() if isinstance(key, str) else ""), item, depth
         yield from _walk(item, depth + 1, budget)
 
 
-def _operations(tool: str, args: dict) -> tuple[list[str], list[str]]:
-    """("<tool>:<action>" for every action key anywhere in *args*, "<tool>:<value>" for every identifier-like string anywhere in
-    *args*), each in order without repeats. The second list is what deny rules are also checked against, so a denied action is
-    caught under any key name or nesting; allow rules only ever use the first."""
+def _operations(tool: str, args: dict) -> tuple[list[str], list[str], bool]:
+    """("<tool>:<action>" for each action key near the top of *args*, "<tool>:<name>" for each snake_case name anywhere in *args*
+    outside path and URL keys, and whether the arguments were too large or deep to read whole), names in order without repeats.
+    Deny rules are checked against both lists, so a denied action is caught under any key name or nesting; allow rules only use the
+    first. Only a generic tool (not the built-in file, terminal or code tools) is read for names."""
     ops: list[str] = []
     idents: list[str] = []
-    for key, value in _walk(args):
-        value = value.strip()
-        if key in OPERATION_KEYS and value:
-            op = f"{tool}:{value}"
-            if op not in ops:
-                ops.append(op)
-        if _IDENT.match(value):
-            ident = f"{tool}:{value}"
-            if ident not in idents:
-                idents.append(ident)
-    return ops, idents
+    try:
+        for key, value, depth in _walk(args):
+            value = value.strip()
+            if key in OPERATION_KEYS and value and depth <= _OPERATION_DEPTH:
+                op = f"{tool}:{value}"
+                if op not in ops:
+                    ops.append(op)
+            if key not in URL_KEYS and key not in PATH_KEYS and _IDENT.match(value):
+                ident = f"{tool}:{value}"
+                if ident not in idents:
+                    idents.append(ident)
+    except _Truncated:
+        return ops, idents, True
+    return ops, idents, False
 
 
 def _terminal(shape: CallShape, args: dict, cwd: str, root: str) -> None:
@@ -193,8 +208,8 @@ def normalize_call(tool: str, args: Any, cwd: str, root: str | None = None) -> C
         if tool == "search_files" and str(args.get("target") or "").lower() == "files":
             shape.listing = True
     # Generic extraction for every tool, including unknown MCP/plugin tools.
-    if tool != "terminal" and tool not in CODE_TOOLS:
-        shape.operations, shape.identifiers = _operations(tool, args)
+    if tool != "terminal" and tool not in CODE_TOOLS and tool not in WRITE_TOOLS and tool not in READ_PATH_TOOLS:
+        shape.operations, shape.identifiers, shape.unread = _operations(tool, args)
     for key in sorted(args, key=str):
         k = str(key).lower()
         if tool == "terminal" and k in ("command", "workdir"):

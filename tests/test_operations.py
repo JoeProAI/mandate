@@ -91,10 +91,28 @@ def test_a_denied_action_is_caught_under_any_key_or_nesting():
     for args in shapes:
         violations = P.check(normalize_call(COMPOSIO, args, "/w"), deny)
         assert [v.family for v in violations] == ["operations_deny"], args
-    # Prose is not an identifier: a report that mentions refunds is not a refund.
-    report = normalize_call("write_file", {"path": "reports/ar.md", "content": "Refunds issued: 0. Bank holiday on Friday."}, "/w")
+    # Prose, paths, URLs and the built-in file tools are not names: mentioning refunds or a bank is not a refund or a bank change.
+    report = normalize_call("write_file", {"path": "reports/bank-refunds.md", "content": "Refunds issued: 0. Bank holiday."}, "/w")
     assert P.check(report, P.Policy(job="j", tools=[P.Rule("write_file")], writes=[P.Rule("reports/*.md")],
-                                   operations_deny=[P.Rule("*:*REFUND*")])) == []
+                                   operations_deny=[P.Rule("*:*REFUND*"), P.Rule("*:*BANK*")])) == []
+    page = normalize_call("web_extract", {"url": "https://bankrate.com/refund_policy", "note": "Bank refund FAQ"}, "/w")
+    assert [v.family for v in P.check(page, P.Policy(job="j", tools=[P.Rule("web_extract")], hosts=[P.Rule("bankrate.com")],
+                                                    operations_deny=[P.Rule("*:*BANK*")]))] == []
+
+
+def test_arguments_too_large_or_deep_to_read_never_clear_a_deny():
+    deny = P.Policy(job="j", tools=[P.Rule(COMPOSIO)], operations_deny=[P.Rule("*:*REFUND*")])
+    padded = {"tools": [{"tool_slug": "QUICKBOOKS_LIST_INVOICES"}] * 2100 + [{"tool_slug": "QUICKBOOKS_CREATE_REFUND_RECEIPT"}]}
+    deep = {"a": {"b": {"c": {"d": {"e": {"f": {"g": {"tool_slug": "QUICKBOOKS_CREATE_REFUND_RECEIPT"}}}}}}}}
+    for args in (padded, deep):
+        assert [v.family for v in P.check(normalize_call(COMPOSIO, args, "/w"), deny)] == ["operations_deny"]
+    # Without deny rules a large call is only checked by its readable actions, as before.
+    assert P.check(normalize_call(COMPOSIO, padded, "/w"), P.Policy(job="j", tools=[P.Rule(COMPOSIO)])) == []
+
+
+def test_an_action_key_deep_in_a_payload_is_data_not_an_operation():
+    shape = normalize_call("mcp__github__create_issue", {"title": "x", "body": {"event": {"payload": {"action": "opened"}}}}, "/w")
+    assert shape.operations == []
 
 
 def test_a_denied_action_is_never_escalated_to_an_approval(tmp_path, sandbox):
