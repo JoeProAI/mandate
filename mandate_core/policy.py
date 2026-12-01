@@ -283,10 +283,12 @@ def check(shape: CallShape, policy: Policy, writes_so_far: int = 0, written: set
     for h in shape.hosts:
         if not any(host_match(r.value, h) for r in policy.hosts):
             out.append(Violation("hosts", h, f"host {h} is not in the mandate"))
+    denied = [s for s in dict.fromkeys(shape.operations + shape.identifiers)
+              if any(_op_match(r.value, s) for r in policy.operations_deny)]
+    for op in denied:
+        out.append(Violation("operations_deny", op, f"operation {op} is denied by the mandate"))
     for op in shape.operations:
-        if any(_op_match(r.value, op) for r in policy.operations_deny):
-            out.append(Violation("operations_deny", op, f"operation {op} is denied by the mandate"))
-        elif policy.operations is not None and not any(_op_match(r.value, op) for r in policy.operations):
+        if op not in denied and policy.operations is not None and not any(_op_match(r.value, op) for r in policy.operations):
             out.append(Violation("operations", op, f"operation {op} is not in the mandate"))
     if policy.max_writes_per_run is not None and shape.write_count:
         cost = write_cost(shape, policy, written)

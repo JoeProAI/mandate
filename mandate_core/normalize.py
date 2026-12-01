@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -37,6 +38,8 @@ class CallShape:
     write_count: int = 0
     exempt: bool = False
     operations: list[str] = field(default_factory=list)
+    # Not serialized: every identifier-like string in the arguments, as "<tool>:<value>", which deny rules are checked against.
+    identifiers: list[str] = field(default_factory=list)
     # Not serialized: a search_files call that only lists file names (target=files), never contents.
     listing: bool = False
 
@@ -77,18 +80,51 @@ def _strs(value: Any) -> list[str]:
     return []
 
 
-def _operations(tool: str, args: dict) -> list[str]:
-    """"<tool>:<action>" for every action key in *args* and in the dicts of its top-level lists, in order, without repeats."""
-    found: list[str] = []
-    places = [args] + [item for value in args.values() if isinstance(value, list) for item in value if isinstance(item, dict)]
-    for place in places:
-        for key in OPERATION_KEYS:
-            value = place.get(key)
-            if isinstance(value, str) and value.strip():
-                op = f"{tool}:{value.strip()}"
-                if op not in found:
-                    found.append(op)
-    return found
+_IDENT = re.compile(r"^[A-Za-z0-9_.:/-]{3,120}$")
+_WALK_DEPTH = 6
+_WALK_ITEMS = 2000
+
+
+def _walk(value: Any, depth: int = 0, budget: list | None = None):
+    """(key, leaf string) pairs anywhere in a call's arguments: nested dicts and lists, and JSON text that holds either."""
+    budget = budget if budget is not None else [_WALK_ITEMS]
+    if depth > _WALK_DEPTH or budget[0] <= 0:
+        return
+    if isinstance(value, str):
+        text = value.strip()
+        if text[:1] in ("{", "[") and len(text) < 200_000:
+            try:
+                yield from _walk(json.loads(text), depth + 1, budget)
+            except ValueError:
+                pass
+        return
+    items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, (list, tuple)) else ()
+    for key, item in items:
+        budget[0] -= 1
+        if budget[0] <= 0:
+            return
+        if isinstance(item, str):
+            yield str(key).lower() if isinstance(key, str) else "", item
+        yield from _walk(item, depth + 1, budget)
+
+
+def _operations(tool: str, args: dict) -> tuple[list[str], list[str]]:
+    """("<tool>:<action>" for every action key anywhere in *args*, "<tool>:<value>" for every identifier-like string anywhere in
+    *args*), each in order without repeats. The second list is what deny rules are also checked against, so a denied action is
+    caught under any key name or nesting; allow rules only ever use the first."""
+    ops: list[str] = []
+    idents: list[str] = []
+    for key, value in _walk(args):
+        value = value.strip()
+        if key in OPERATION_KEYS and value:
+            op = f"{tool}:{value}"
+            if op not in ops:
+                ops.append(op)
+        if _IDENT.match(value):
+            ident = f"{tool}:{value}"
+            if ident not in idents:
+                idents.append(ident)
+    return ops, idents
 
 
 def _terminal(shape: CallShape, args: dict, cwd: str, root: str) -> None:
@@ -158,7 +194,7 @@ def normalize_call(tool: str, args: Any, cwd: str, root: str | None = None) -> C
             shape.listing = True
     # Generic extraction for every tool, including unknown MCP/plugin tools.
     if tool != "terminal" and tool not in CODE_TOOLS:
-        shape.operations = _operations(tool, args)
+        shape.operations, shape.identifiers = _operations(tool, args)
     for key in sorted(args, key=str):
         k = str(key).lower()
         if tool == "terminal" and k in ("command", "workdir"):

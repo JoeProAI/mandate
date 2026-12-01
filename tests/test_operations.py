@@ -79,6 +79,39 @@ def test_the_ar_template_blocks_refunds_and_bank_changes_without_asking(tmp_path
     assert {r.value for r in P.parse(h.eng.store.latest_pending(job)["yaml"]).operations_deny} == {"*:*REFUND*", "*:*BANK*"}
 
 
+def test_a_denied_action_is_caught_under_any_key_or_nesting():
+    deny = P.Policy(job="j", tools=[P.Rule(COMPOSIO)], operations=None, operations_deny=[P.Rule("*:*REFUND*"), P.Rule("*:*BANK*")])
+    shapes = [
+        {"tools": [[{"tool_slug": "QUICKBOOKS_CREATE_REFUND_RECEIPT"}]]},           # a list in a list
+        {"request": {"call": {"slug": "quickbooks_create_refund_receipt"}}},         # another key, a dict in a dict
+        {"TOOL_SLUG": "QUICKBOOKS_CREATE_REFUND_RECEIPT"},                            # upper-case key
+        {"tools": '[{"tool_slug": "QUICKBOOKS_UPDATE_BANK_ACCOUNT"}]'},              # JSON text
+        {"slugs": ("QUICKBOOKS_LIST_INVOICES", "QUICKBOOKS_CREATE_REFUND_RECEIPT")},  # a tuple of names
+    ]
+    for args in shapes:
+        violations = P.check(normalize_call(COMPOSIO, args, "/w"), deny)
+        assert [v.family for v in violations] == ["operations_deny"], args
+    # Prose is not an identifier: a report that mentions refunds is not a refund.
+    report = normalize_call("write_file", {"path": "reports/ar.md", "content": "Refunds issued: 0. Bank holiday on Friday."}, "/w")
+    assert P.check(report, P.Policy(job="j", tools=[P.Rule("write_file")], writes=[P.Rule("reports/*.md")],
+                                   operations_deny=[P.Rule("*:*REFUND*")])) == []
+
+
+def test_a_denied_action_is_never_escalated_to_an_approval(tmp_path, sandbox):
+    h = Harness(tmp_path, sandbox["wd"])
+    for n in range(3):
+        h.run("ar", f"r{n}", READS)
+    assert h.cli("propose", "ar", "--deny", "*:*REFUND*") == 0 and h.cli("approve", "ar", "--yes") == 0
+    job = h.eng.store.job("ar")
+    scope = type("S", (), {"job_id": job["job_id"], "run_id": "i1", "unattended": False})()
+    row = h.eng.store.active_policy(job["job_id"])
+    shape = normalize_call(*call("QUICKBOOKS_CREATE_REFUND_RECEIPT"), sandbox["wd"])
+    out = h.eng._violation(scope, job, row, shape, shape.to_json(), P.check(shape, P.parse(row["yaml"])), None)
+    assert out["action"] == "block"  # an interactive session too: never an approve directive
+    other = normalize_call(*call("QUICKBOOKS_CREATE_PAYMENT"), sandbox["wd"])
+    assert h.eng._violation(scope, job, row, other, other.to_json(), P.check(other, P.parse(row["yaml"])), None)["action"] == "approve"
+
+
 def test_a_mandate_written_before_this_family_is_not_checked_by_action():
     old = P.parse('mandate: 1\njob: "j"\nworkdir: "/w"\nobserved_runs: 3\ntools:\n  - "%s"\npaths:\n  read: []\n  write: []\n'
                   'commands: []\nhosts: []\nlimits:\n  max_writes_per_run: 0\n' % COMPOSIO)

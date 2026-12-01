@@ -143,7 +143,9 @@ class Engine:
         store = self.store
         first = violations[0]
         interactive_action = str(self.config("interactive_violation", "approve") or "approve")
-        escalate = (not scope.unattended) and interactive_action == "approve"
+        # A denied operation is never escalated, interactive or not: the mandate says it never runs.
+        denied = any(v.family == "operations_deny" for v in violations)
+        escalate = (not scope.unattended) and interactive_action == "approve" and not denied
         drift_id = store.add_drift(scope.job_id, scope.run_id, shape.tool, shape.summary, first.family,
                                    first.subject, "; ".join(v.reason for v in violations)[:1000], row["version"],
                                    "escalated" if escalate else "blocked", data)

@@ -343,6 +343,9 @@ def cmd_widen(args, eng: Engine) -> int:
     sh = CallShape.from_json(shape)
     # Widen every failing aspect of the drifted call, not only the first.
     violations = P.check(sh, new, 0)
+    if violations and all(v.family == "operations_deny" for v in violations):
+        print(f"drift #{d['id']} is a denied operation; widening never removes a deny rule. Nothing proposed.")
+        return 0
     if not violations:
         print(f"drift #{d['id']} is already allowed by v{base_row['version']}")
         return 0
