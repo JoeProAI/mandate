@@ -102,12 +102,26 @@ def test_a_denied_action_is_caught_under_any_key_or_nesting():
 
 def test_arguments_too_large_or_deep_to_read_never_clear_a_deny():
     deny = P.Policy(job="j", tools=[P.Rule(COMPOSIO)], operations_deny=[P.Rule("*:*REFUND*")])
-    padded = {"tools": [{"tool_slug": "QUICKBOOKS_LIST_INVOICES"}] * 2100 + [{"tool_slug": "QUICKBOOKS_CREATE_REFUND_RECEIPT"}]}
-    deep = {"a": {"b": {"c": {"d": {"e": {"f": {"g": {"tool_slug": "QUICKBOOKS_CREATE_REFUND_RECEIPT"}}}}}}}}
+    padded = {"tools": [{"tool_slug": "QUICKBOOKS_LIST_INVOICES"}] * 50_100 + [{"tool_slug": "QUICKBOOKS_CREATE_REFUND_RECEIPT"}]}
+    deep = {"tool_slug": "QUICKBOOKS_CREATE_REFUND_RECEIPT"}  # past the depth bound: never read, still blocked
+    for _ in range(40):
+        deep = {"x": deep}
     for args in (padded, deep):
         assert [v.family for v in P.check(normalize_call(COMPOSIO, args, "/w"), deny)] == ["operations_deny"]
     # Without deny rules a large call is only checked by its readable actions, as before.
     assert P.check(normalize_call(COMPOSIO, padded, "/w"), P.Policy(job="j", tools=[P.Rule(COMPOSIO)])) == []
+
+
+def test_ordinary_large_or_nested_connector_payloads_are_read_whole():
+    deny = P.Policy(job="j", tools=[P.Rule(COMPOSIO)], operations_deny=[P.Rule("*GMAIL_DELETE*")])
+    notion = {"tools": [{"tool_slug": "NOTION_CREATE_PAGE", "arguments": {"parent": {"page_id": "abc"}, "children": [
+        {"object": "block", "type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "text": {"content": "Overdue: 3",
+                                                                                                         "link": None}}]}}]}}]}
+    sheets = {"tools": [{"tool_slug": "GOOGLESHEETS_BATCH_UPDATE",
+                         "arguments": {"values": [[f"r{i}", i, "ok"] for i in range(3000)]}}]}
+    for args in (notion, sheets):
+        shape = normalize_call(COMPOSIO, args, "/w")
+        assert not shape.unread and P.check(shape, deny) == []
 
 
 def test_an_action_key_deep_in_a_payload_is_data_not_an_operation():

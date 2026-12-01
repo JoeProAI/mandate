@@ -84,8 +84,8 @@ def _strs(value: Any) -> list[str]:
 
 _IDENT = re.compile(r"^[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+$")  # a snake_case name (a connector action), never prose, a path or a URL
 _OPERATION_DEPTH = 2  # action keys count at the top level, in a top-level list's items and one dict below
-_WALK_DEPTH = 6
-_WALK_ITEMS = 2000
+_WALK_DEPTH = 32
+_WALK_ITEMS = 50_000
 
 
 class _Truncated(Exception):
